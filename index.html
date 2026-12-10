@@ -75,6 +75,386 @@
   <section id="screen-home" hidden>
     <h1>Familien-Hitster</h1>
     <button class="big" id="btn-scan">Karte<br>scannen</button>
+    <p>Tipp: Spiel vor der ersten Runde in der Spotify-App kurz einen Song an, damit das Handy als Gerät erkannt wird.</p>
+  </section>
+
+  <section id="screen-scan" hidden>
+    <div id="reader"></div>
+    <button class="btn secondary" id="btn-cancel">Abbrechen</button>
+  </section>
+
+  <section id="screen-play" hidden>
+    <div class="disc" id="disc"></div>
+    <p>Welcher Song? Aus welchem Jahr?</p>
+    <div class="row">
+      <button class="btn secondary" id="btn-pause">Pause</button>
+      <button class="btn" id="btn-next">Nächste Karte</button>
+    </div>
+  </section>
+
+  <p id="msg"></p>
+  <button class="link" id="btn-logout" hidden>Abmelden</button>
+</main>
+
+<script>
+// ===================== Configuration =====================
+const CLIENT_ID = "3bf1dfd056e94e94b7148790ef0d238a";           // from developer.spotify.com
+const REDIRECT_URI = location.origin + location.pathname; // must match the dashboard entry exactly
+const SCOPES = "user-modify-playback-state user-read-playback-state";
+
+// ===================== UI helpers =====================
+const $ = (id) => document.getElementById(id);
+const SCREENS = ["setup", "login", "home", "scan", "play"];
+
+function show(name) {
+  SCREENS.forEach((s) => ($("screen-" + s).hidden = s !== name));
+  $("btn-logout").hidden = !["home", "play"].includes(name);
+}
+
+function msg(text, isError = false) {
+  $("msg").textContent = text || "";
+  $("msg").className = isError ? "error" : "";
+}
+
+/** Error whose message is safe to show to the players. */
+class UserError extends Error {}
+
+// ===================== Auth (Authorization Code + PKCE, no backend needed) =====================
+function randomString(length) {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const values = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(values, (v) => chars[v % chars.length]).join("");
+}
+
+async function sha256Base64Url(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return btoa(String.fromCharCode(...new Uint8Array(digest)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function login() {
+  const verifier = randomString(64);
+  localStorage.setItem("pkce_verifier", verifier);
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    response_type: "code",
+    redirect_uri: REDIRECT_URI,
+    scope: SCOPES,
+    code_challenge_method: "S256",
+    code_challenge: await sha256Base64Url(verifier),
+  });
+  location.href = "https://accounts.spotify.com/authorize?" + params;
+}
+
+function getToken() {
+  try { return JSON.parse(localStorage.getItem("sp_token")); } catch { return null; }
+}
+
+function saveToken(data) {
+  const token = {
+    access: data.access_token,
+    // Spotify may omit a new refresh token on refresh; keep the old one then
+    refresh: data.refresh_token || getToken()?.refresh,
+    expires: Date.now() + (data.expires_in - 60) * 1000,
+  };
+  localStorage.setItem("sp_token", JSON.stringify(token));
+  return token;
+}
+
+async function tokenRequest(params) {
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }),
+  });
+  if (!res.ok) throw new Error("Token request failed: " + res.status);
+  return saveToken(await res.json());
+}
+
+/** Handles the redirect back from Spotify (?code=... or ?error=...). */
+async function handleRedirect() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has("code") && !params.has("error")) return;
+  history.replaceState(null, "", REDIRECT_URI); // remove code from the address bar
+  if (params.has("error")) throw new UserError("Spotify-Login wurde abgebrochen.");
+  await tokenRequest({
+    grant_type: "authorization_code",
+    code: params.get("code"),
+    redirect_uri: REDIRECT_URI,
+    code_verifier: localStorage.getItem("pkce_verifier"),
+  });
+  localStorage.removeItem("pkce_verifier");
+}
+
+/** Returns a valid access token, refreshing it if needed (or if forced). */
+async function accessToken(forceRefresh = false) {
+  let token = getToken();
+  if (!token) return null;
+  if (forceRefresh || Date.now() > token.expires) {
+    if (!token.refresh) return null;
+    try {
+      token = await tokenRequest({ grant_type: "refresh_token", refresh_token: token.refresh });
+    } catch {
+      localStorage.removeItem("sp_token");
+      return null;
+    }
+  }
+  return token.access;
+}
+
+function logout() {
+  localStorage.removeItem("sp_token");
+  msg("");
+  show("login");
+}
+
+// ===================== Spotify Web API =====================
+async function api(method, path, body, isRetry = false) {
+  const token = await accessToken();
+  if (!token) {
+    show("login");
+    throw new UserError("Bitte neu mit Spotify verbinden.");
+  }
+  const res = await fetch("https://api.spotify.com/v1" + path, {
+    method,
+    headers: {
+      Authorization: "Bearer " + token,
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && !isRetry) {
+    await accessToken(true);
+    return api(method, path, body, true);
+  }
+  return res;
+}
+
+/** Picks a playback device: active one first, then a smartphone, then anything. */
+async function findDevice() {
+  const res = await api("GET", "/me/player/devices");
+  if (!res.ok) return null;
+  const { devices = [] } = await res.json();
+  const usable = devices.filter((d) => !d.is_restricted);
+  const device = usable.find((d) => d.is_active) || usable.find((d) => d.type === "Smartphone") || usable[0];
+  return device ? device.id : null;
+}
+
+function checkPlayResponse(res) {
+  if (res.ok) return;
+  if (res.status === 403) {
+    throw new UserError("Spotify verweigert die Wiedergabe. Ist das Konto Premium und im Spotify-Dashboard unter „User Management“ eingetragen?");
+  }
+  if (res.status === 429) throw new UserError("Zu viele Anfragen an Spotify – kurz warten und nochmal versuchen.");
+  throw new UserError("Fehler beim Abspielen (" + res.status + ").");
+}
+
+async function playTrack(trackId) {
+  const body = { uris: ["spotify:track:" + trackId] };
+  let res = await api("PUT", "/me/player/play", body);
+  if (res.status === 404) {
+    // No active device: try to wake one up explicitly
+    const deviceId = await findDevice();
+    if (!deviceId) {
+      throw new UserError("Kein Spotify-Gerät gefunden. Spiel in der Spotify-App kurz einen Song an, wechsle zurück und scanne nochmal.");
+    }
+    res = await api("PUT", "/me/player/play?device_id=" + encodeURIComponent(deviceId), body);
+  }
+  checkPlayResponse(res);
+}
+
+// ===================== QR scanning =====================
+/** Accepts open.spotify.com/(intl-xx/)track/ID links, spotify:track:ID URIs or a bare ID. */
+function parseTrackId(text) {
+  const s = String(text).trim();
+  const match = s.match(/track[/:]([A-Za-z0-9]{22})/) || s.match(/^([A-Za-z0-9]{22})$/);
+  return match ? match[1] : null;
+}
+
+let scanner = null;
+let scanHandled = false;
+
+async function startScan() {
+  msg("");
+  show("scan");
+  scanHandled = false;
+  scanner = scanner || new Html5Qrcode("reader", { verbose: false });
+  try {
+    await scanner.start(
+      { facingMode: "environment" },
+      {
+        fps: 10,
+        qrbox: (w, h) => {
+          const size = Math.floor(Math.min(w, h) * 0.7);
+          return { width: size, height: size };
+        },
+      },
+      onScan,
+      () => {} // ignore "no code in frame" callbacks
+    );
+  } catch {
+    show("home");
+    msg("Kamera konnte nicht gestartet werden. Bitte Kamerazugriff im Browser erlauben.", true);
+  }
+}
+
+async function stopScan() {
+  if (scanner && scanner.isScanning) {
+    try { await scanner.stop(); } catch { /* already stopped */ }
+  }
+}
+
+async function onScan(text) {
+  if (scanHandled) return;
+  const trackId = parseTrackId(text);
+  if (!trackId) {
+    msg("Das ist kein Spotify-Song-Code.", true);
+    return;
+  }
+  scanHandled = true;
+  await stopScan();
+  msg("");
+  setPaused(false);
+  show("play");
+  try {
+    await playTrack(trackId);
+  } catch (e) {
+    show("home");
+    msg(e instanceof UserError ? e.message : "Unerwarteter Fehler – bitte nochmal versuchen.", true);
+  }
+}
+
+// ===================== Playback controls =====================
+let paused = false;
+
+function setPaused(value) {
+  paused = value;
+  $("btn-pause").textContent = paused ? "Weiter" : "Pause";
+  $("disc").classList.toggle("paused", paused);
+}
+
+async function togglePause() {
+  try {
+    const res = await api("PUT", paused ? "/me/player/play" : "/me/player/pause");
+    checkPlayResponse(res);
+    setPaused(!paused);
+  } catch (e) {
+    msg(e instanceof UserError ? e.message : "Unerwarteter Fehler.", true);
+  }
+}
+
+async function nextCard() {
+  // Keep the current song playing while scanning: on iOS a paused Spotify app
+  // gets suspended in the background and disappears as a playback device.
+  // The next scan simply replaces the running song.
+  startScan();
+}
+
+// Keep the screen on during the game where supported
+async function keepAwake() {
+  try { await navigator.wakeLock?.request("screen"); } catch { /* not supported */ }
+}
+
+// ===================== Init =====================
+$("btn-login").onclick = login;
+$("btn-scan").onclick = () => { keepAwake(); startScan(); };
+$("btn-cancel").onclick = async () => { await stopScan(); show("home"); };
+$("btn-pause").onclick = togglePause;
+$("btn-next").onclick = nextCard;
+$("btn-logout").onclick = logout;
+
+(async function init() {
+  $("redirect-uri").textContent = REDIRECT_URI;
+  if (CLIENT_ID.startsWith("HIER")) {
+    show("setup");
+    return;
+  }
+  try {
+    await handleRedirect();
+  } catch (e) {
+    msg(e instanceof UserError ? e.message : "Login fehlgeschlagen. Stimmt die Redirect-URI im Spotify-Dashboard?", true);
+  }
+  show(getToken() ? "home" : "login");
+})();
+</script>
+</body>
+</html><!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Hitster">
+<meta name="theme-color" content="#14121c">
+<title>Familien-Hitster</title>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  :root {
+    --bg: #14121c;
+    --fg: #f4f1fa;
+    --muted: #9a94ad;
+    --accent: #ff3d7f;
+    --accent2: #7c5cff;
+    --error: #ff8a8a;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { min-height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; padding: calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom));
+    text-align: center; gap: 20px; }
+  section { display: flex; flex-direction: column; align-items: center; gap: 24px; width: 100%; max-width: 420px; }
+  section[hidden] { display: none; }
+  h1 { font-size: 2.2rem; margin: 0; letter-spacing: -0.02em;
+    background: linear-gradient(90deg, var(--accent), var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p { color: var(--muted); margin: 0; line-height: 1.5; }
+  code { background: #ffffff14; padding: 2px 6px; border-radius: 6px; color: var(--fg); word-break: break-all; }
+  button { font: inherit; border: 0; cursor: pointer; color: var(--fg); }
+  .btn { background: linear-gradient(135deg, var(--accent), var(--accent2)); padding: 16px 28px;
+    border-radius: 999px; font-size: 1.1rem; font-weight: 600; width: 100%; }
+  .btn.secondary { background: #ffffff14; }
+  .big { width: 220px; height: 220px; border-radius: 50%; font-size: 1.4rem; font-weight: 700;
+    background: radial-gradient(circle at 30% 30%, var(--accent), var(--accent2));
+    box-shadow: 0 20px 60px #ff3d7f40; }
+  .big:active { transform: scale(0.97); }
+  .link { background: none; color: var(--muted); font-size: 0.9rem; text-decoration: underline; }
+  #reader { width: 100%; border-radius: 20px; overflow: hidden; background: #000; }
+  #reader video { border-radius: 20px; }
+  #msg { min-height: 1.5em; max-width: 420px; }
+  #msg.error { color: var(--error); }
+
+  /* Animated disc shown while a song plays; deliberately shows no track info */
+  .disc { width: 220px; height: 220px; border-radius: 50%; position: relative;
+    background: repeating-radial-gradient(circle, #1e1b29 0 4px, #26223a 4px 6px);
+    box-shadow: 0 0 0 6px #ffffff10; animation: spin 3s linear infinite; }
+  .disc::after { content: ""; position: absolute; inset: 35%; border-radius: 50%;
+    background: radial-gradient(circle at 30% 30%, var(--accent), var(--accent2)); }
+  .disc.paused { animation-play-state: paused; opacity: 0.6; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .row { display: flex; gap: 12px; width: 100%; }
+  .row .btn { flex: 1; }
+</style>
+</head>
+<body>
+<main>
+  <!-- Shown until a Client ID is configured -->
+  <section id="screen-setup" hidden>
+    <h1>Einrichtung</h1>
+    <p>Trag oben im Code deine Spotify <b>Client-ID</b> ein (Variable <code>CLIENT_ID</code>).</p>
+    <p>Diese Redirect-URI muss im Spotify-Dashboard exakt so eingetragen sein:<br><code id="redirect-uri"></code></p>
+  </section>
+
+  <section id="screen-login" hidden>
+    <h1>Familien-Hitster</h1>
+    <p>Einmal mit Spotify verbinden (Premium nötig). Danach läuft die Musik über die Spotify-App, ohne dass jemand den Titel sieht.</p>
+    <button class="btn" id="btn-login">Mit Spotify verbinden</button>
+  </section>
+
+  <section id="screen-home" hidden>
+    <h1>Familien-Hitster</h1>
+    <button class="big" id="btn-scan">Karte<br>scannen</button>
     <p>Tipp: Öffne vor der ersten Runde kurz die Spotify-App, damit das Handy als Gerät erkannt wird.</p>
   </section>
 
